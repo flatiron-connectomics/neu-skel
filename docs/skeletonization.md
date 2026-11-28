@@ -163,31 +163,39 @@ overwhelmingly boundary convolution inside bulbs. It was not choosing branches
 better, it was tracing nearly everything — including the third of its cable NeuTu
 deliberately rejects.
 
-### `fix_borders=True`, and the seam join
+### `fix_borders=True`: one seam vertex, shared by both blocks
 
-Block-first tracing needs fragments from adjacent blocks to meet, so
-`border_targets` makes the **centre of each face-contact area** a mandatory
-target, exempt from `min_length`. It delegates to
-`kimimaro.intake.compute_border_targets` rather than reimplementing the rule,
-because stage-2 fusion was built against that rule and a divergence would break
-the seam join silently.
+Block-first tracing needs fragments from adjacent blocks to meet. Each block is
+read with a **one-voxel halo** of its neighbours (`neu_morpho.halo.halo_region`,
+split by `skeletonize.split_halo`). Where a body crosses a face, its **crossing
+window** is the set of voxels its own face slice and the neighbour's plane both
+hold; both blocks see the same two planes, so both compute the same window and,
+with `kimimaro.skeletontricks.find_border_targets`, the same deepest point of
+each of its connected regions (`skeletonize.seam_targets`). That point is a
+mandatory target for the tracer, exempt from `min_length`; after tracing, the
+vertex at it is moved half a voxel onto the **face plane**, formed from its global
+voxel coordinate so both blocks produce it bitwise. `fuse_body` welds a body by
+merging that vertex (`consolidate`), and reports `seam_join_cable_added_nm == 0`.
 
-**Adjacent blocks do not share a plane**, so on curved structure the two contact
-centres genuinely differ. On a split synthetic tube, seam offset without → with:
-straight 5.10 → **0.00** voxels, bent 4.12 → **2.83**. The bent residual *exceeds*
-the auto `join_radius_nm` (2 voxels = 64 nm at scale 2), so do not assume zero
-offset from the straight case. On real bodies, though, seam gaps are
-**1.00–1.41 voxels, already inside the default join**, and a production run's
-39,167 seam joins added only 0.34% cable — so the default is adequate as
-measured. A 16-voxel halo was built to improve this, measured to make it slightly
-*worse* (1.73), and removed.
+The previous rule (`kimimaro.intake.compute_border_targets`, still used by
+`neutu_trace.border_targets` when a block has no neighbour information and by the
+`kimimaro` tracer) found the contact centre on each block's **own** face slice.
+Adjacent blocks do not share a slice, so on anything but a straight tube the two
+centres differed — measured 2.83 voxels on a bent synthetic tube, 1.00–1.41 on
+real bodies — and the seam join bridged them with a straight edge: the jog at
+block boundaries. With the window rule the offset is **0.00** on both. A 16-voxel
+halo had been tried before this, tracing the halo and keeping the old targets; it
+made the offset slightly worse (1.73), which is why the fix is the shared point,
+not more context.
 
-**`fix_borders` costs one spur per block face, per body**, because TEASAR's own
-extremum on a face need not be the contact centre. That spur is exactly what a
-tick filter targets, so **`fuse_body` joins seams BEFORE removing ticks** — the
-order is load-bearing, and reversing it would amputate every reaching branch and
-fuse a body into disconnected block-length stubs while every block still reported
-`written`. A large `tick_branches_removed` is therefore expected, not alarming.
+**Seam targets are traced first.** `_trace_component` pops the mandatory border
+targets before the geodesic extremum. The extremum of a cut body usually lies on
+the same face, and traced second its path adds only the un-invalidated stub from
+the trunk to the face, which `min_length` rejects; traced first it was the trunk,
+and the mandatory path to the target became a spur per face per body that the
+fusion's tick filter had to remove. `fuse_body` still joins seams **before**
+removing ticks — the fallback join (`join_radius_nm`, seam scale) covers a seam
+the tracer could not reach, and ticks removed first would amputate it.
 
 ## Things established as wrong — do not re-derive
 

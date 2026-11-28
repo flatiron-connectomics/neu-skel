@@ -316,7 +316,8 @@ def test_op_reports_fusion_stats(tmp_path):
     fs = summary["fusion_stats"]
     assert fs["n_bodies"] == 1
     assert fs["dust_comps_dropped"] >= 1 and fs["tick_branches_removed"] >= 1
-    assert fs["inferred_cable_fraction"] > 0        # the seam edges are inferred
+    # seams are welded at a shared vertex, so no cable is inferred for them
+    assert fs["inferred_cable_fraction"] == 0 and fs["bodies_multi_component"] == 0
 
     import json
     rows = [json.loads(ln) for ln in open(stats_path)]

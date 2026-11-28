@@ -21,6 +21,8 @@ def test_the_skel_worker_retries_a_transient_read(monkeypatch, tmp_path):
     reads = []
 
     class Flaky:
+        shape = vol.shape
+
         def read_region(self, region):
             reads.append(region)
             if len(reads) == 1:

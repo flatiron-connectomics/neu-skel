@@ -41,9 +41,13 @@ from neu_morpho.ops.manifest import (FAILED, FailureBreaker, check_grid,
 from neu_morpho.precomputed import write_body_skeleton, write_skeleton_info
 
 from .config import SkeletonConfig
-from .skeletonize import fuse_body, fusion_stats_summary, skeletonize_block
+from .skeletonize import fuse_body, fusion_stats_summary, skeletonize_block, split_halo
 
 logger = logging.getLogger(__name__)
+
+#: Voxels of each neighbouring block read with a block: the plane beyond each face, from
+#: which both blocks derive the same seam point (``skeletonize.seam_targets``).
+SEAM_HALO = 1
 
 
 # --------------------------------------------------------------------------- #
@@ -52,15 +56,20 @@ logger = logging.getLogger(__name__)
 def _chunk_block(block, *, seg_spec: dict, chunked_dir: str, cfg: SkeletonConfig,
                  allow: set[int] | None,
                  level_origin_nm: Sequence[float] = (0.0, 0.0, 0.0)) -> tuple:
-    """Trace one block into fragments. The read retries transient store errors; one
-    that persists still fails the stage."""
+    """Trace one block, read with a one-voxel halo of its neighbours, into fragments.
+    The read retries transient store errors; one that persists still fails the stage."""
+    from neu_morpho.halo import halo_region
     from neu_vol.backends.base import open_backend
     from neu_vol.retry import with_retry
 
-    seg = with_retry(lambda: open_backend(seg_spec).read_region(block.region),
-                     label=f"skel block {block.index}")       # one block at the skeleton scale
+    backend = open_backend(seg_spec)
+    read, halo_lo, halo_hi = halo_region(block.region, backend.shape, SEAM_HALO)
+    seg_halo = with_retry(lambda: backend.read_region(read),
+                          label=f"skel block {block.index}")  # block + halo, skeleton scale
+    seg, neighbours = split_halo(seg_halo, halo_lo, halo_hi)
     origin_vox = tuple(s.start for s in block.region)
-    skels = skeletonize_block(seg, origin_vox, cfg, allow, level_origin_nm=level_origin_nm)
+    skels = skeletonize_block(seg, origin_vox, cfg, allow, level_origin_nm=level_origin_nm,
+                              neighbours=neighbours)
     for body_id, skel in skels.items():
         _frag.write_skel_fragment(chunked_dir, body_id, block.index, skel, cfg.fragment_format)
     return (block.index, "written" if skels else "empty")
@@ -189,7 +198,9 @@ def skeletonize_segments(
     chunk_todo = ([b for b in blocks
                    if not (resume and is_complete(manifest, "skel-chunk", b.index))]
                   if "skel-chunk" in stages else [])
-    check_grid(manifest, "skel-chunk", grid_record(cfg.block_shape, cfg.anisotropy),
+    check_grid(manifest, "skel-chunk",
+               grid_record(cfg.block_shape, cfg.anisotropy, tracer=str(cfg.tracer),
+                           seams="plane" if cfg.fix_borders else "none"),
                stage="skel", progress_path=progress, record=bool(chunk_todo))
     check_selection(manifest, "skel-chunk", allow, stage="skel", progress_path=progress,
                     record=bool(chunk_todo))

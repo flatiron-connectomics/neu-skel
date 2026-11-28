@@ -352,9 +352,14 @@ def _trace_component(labels, *, scale, const, min_length=MIN_LENGTH,
     # (target, mandatory). Border targets are mandatory: a fragment that skips one
     # will not meet its neighbour across that face, and the seam join is too narrow
     # to rescue it. The extremal point is a target but may be rejected normally.
-    pending = [(tuple(int(v) for v in t), True)
-               for t in (border_targets if border_targets is not None else [])]
-    pending.append((farthest, False))
+    # `pending` is popped from the end, so the border targets go FIRST: the extremum
+    # of a cut body usually lies on the same face, and traced second its path adds
+    # only the un-invalidated stub from the trunk to the face, which min_length
+    # rejects — traced first it is the trunk, and the mandatory path to the border
+    # target becomes a spur the fusion's tick filter has to clean up.
+    pending = [(farthest, False)]
+    pending += [(tuple(int(v) for v in t), True)
+                for t in (border_targets if border_targets is not None else [])]
     misses = 0
     while (remaining > 0 or pending) and len(paths) < max_paths:
         if pending:

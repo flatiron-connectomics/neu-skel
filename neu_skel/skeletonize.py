@@ -36,15 +36,21 @@ def _teasar_params(cfg: SkeletonConfig) -> dict:
 # --------------------------------------------------------------------------- #
 def skeletonize_block(seg_block_zyx: np.ndarray, block_origin_vox_zyx: Sequence[int],
                       cfg: SkeletonConfig, allowlist: set[int] | None = None, *,
-                      level_origin_nm: Sequence[float] = (0.0, 0.0, 0.0)) -> dict[int, object]:
+                      level_origin_nm: Sequence[float] = (0.0, 0.0, 0.0),
+                      neighbours: dict | None = None) -> dict[int, object]:
     """Skeletonize every (allowlisted) label in one block. Returns ``{body_id: Skeleton}``.
 
     ``block_origin_vox_zyx`` is the block's origin in skeleton-scale voxels and
     ``level_origin_nm`` where that scale's index 0 lies (its ``Frame``); vertices come
-    back in **global physical nm (zyx)**. ``fix_borders`` makes
-    kimimaro route each skeleton through the centre of every block-face contact
-    area, so fragments from adjacent blocks meet at the seam and stage 2 can weld
-    them.
+    back in **global physical nm (zyx)**.
+
+    ``neighbours`` is ``{(axis, side): plane}``: the plane of voxels just beyond each
+    block face that has a neighbour (``side`` 0 is the low face), as the stage reads
+    them (:func:`split_halo`). With it the ``neutu`` tracer ends each fragment **on the
+    face plane, at a point both blocks derive from the same two planes**
+    (:func:`seam_targets`), so adjacent fragments share that vertex bitwise and fusion
+    welds them by merging it. Without it (a block that is the whole volume, or the
+    ``kimimaro`` tracer) ``fix_borders`` falls back to each block's own face slice.
     """
     import kimimaro
 
@@ -60,7 +66,13 @@ def skeletonize_block(seg_block_zyx: np.ndarray, block_origin_vox_zyx: Sequence[
                  + np.asarray(level_origin_nm, dtype=np.float64))
 
     if cfg.tracer == "neutu":
-        skels = _skeletonize_block_neutu(labels, present, cfg)
+        # Returns global nm already: a seam vertex has to come out bitwise equal from
+        # both blocks, so it is formed from its global voxel coordinate, never from a
+        # block-local one plus an offset.
+        skels = _skeletonize_block_neutu(labels, present, cfg, neighbours=neighbours,
+                                         origin_vox=block_origin_vox_zyx,
+                                         level_origin_nm=level_origin_nm)
+        return skels
     elif cfg.tracer == "kimimaro":
         skels = kimimaro.skeletonize(
             labels, teasar_params=_teasar_params(cfg), anisotropy=cfg.anisotropy,
@@ -101,8 +113,10 @@ def _label_boxes(labels):
     return out
 
 
-def _skeletonize_block_neutu(labels, present, cfg: SkeletonConfig) -> dict[int, object]:
-    """Trace each label in a block with ``neutu_trace``. Vertices/radii in **nm**.
+def _skeletonize_block_neutu(labels, present, cfg: SkeletonConfig, *, neighbours=None,
+                             origin_vox=(0, 0, 0),
+                             level_origin_nm=(0.0, 0.0, 0.0)) -> dict[int, object]:
+    """Trace each label in a block with ``neutu_trace``. Vertices/radii in **global nm**.
 
     Unlike ``kimimaro.skeletonize``, which batches every ``object_ids`` entry in one
     call, ``neutu_trace.skeletonize`` takes a single binary mask — so this loops. Two
@@ -110,9 +124,11 @@ def _skeletonize_block_neutu(labels, present, cfg: SkeletonConfig) -> dict[int, 
     block holds ~1000 labels (measured: 561 s per block naively, 72 s cropped):
 
     - **bounding boxes**, so each trace sees only the label's own extent;
-    - **face-contact targets**, computed once over the raw label array. They must be
-      found on the BLOCK's faces, not the crop's — cropping moves the faces, and
-      adjacent blocks would stop agreeing on the seam point.
+    - **seam targets**, computed once over the raw label array and its neighbours'
+      planes (:func:`seam_targets`). They must be found on the BLOCK's faces, not the
+      crop's — cropping moves the faces, and adjacent blocks would stop agreeing on the
+      seam point. After tracing, the vertex at each target is moved half a voxel onto
+      the face plane, where the neighbouring block puts the same vertex.
 
     **The unit conversion is load-bearing.** kimimaro is handed
     ``anisotropy=voxel_size`` and returns nm, so the caller only adds the crop origin.
@@ -131,11 +147,16 @@ def _skeletonize_block_neutu(labels, present, cfg: SkeletonConfig) -> dict[int, 
             "anisotropy-aware, so there is no faithful anisotropic form to use.")
 
     boxes = _label_boxes(labels)
-    face_pts = {}
-    if cfg.fix_borders:
+    face_pts, plane_pts = {}, {}
+    if cfg.fix_borders and neighbours is not None:
+        face_pts, plane_pts = seam_targets(labels, neighbours)
+    elif cfg.fix_borders:
+        # No neighbours known: each block's own face slice, kimimaro's rule.
         # compute_border_targets remaps through get_mapping, so passing the raw body
         # ids (not cc labels) returns targets keyed by body id in one pass
         face_pts = neutu_trace.border_targets(np.ascontiguousarray(labels))
+    origin_vox = np.asarray(origin_vox, dtype=np.float64)
+    level_origin = np.asarray(level_origin_nm, dtype=np.float32)
 
     wanted = {int(v) for v in present}
     out: dict[int, object] = {}
@@ -177,12 +198,133 @@ def _skeletonize_block_neutu(labels, present, cfg: SkeletonConfig) -> dict[int, 
         from osteoid import Skeleton
 
         v = v + lo                                            # crop -> block voxels
-        fresh = Skeleton(vertices=(v * vs).astype(np.float32),
+        if ft is not None and body_id in plane_pts:
+            v, r, e = _place_seam_vertices(v, r, e, ft + lo, plane_pts[body_id])
+        # Global voxel coordinates first, then nm: a seam vertex is a half-integer
+        # both blocks hold exactly, and both scale it identically.
+        v_nm = ((v + origin_vox).astype(np.float32) * vs.astype(np.float32)
+                + level_origin).astype(np.float32)
+        fresh = Skeleton(vertices=v_nm,
                          edges=np.asarray(e, dtype=np.uint32).reshape(-1, 2),
                          segid=body_id)
         fresh.radii = (r * float(vs[0])).astype(np.float32)    # voxels -> nm
         out[body_id] = fresh
     return out
+
+
+# --------------------------------------------------------------------------- #
+# Seams: where two blocks' fragments meet
+# --------------------------------------------------------------------------- #
+#: The six block faces as (axis, side); side 0 is the low face.
+FACES = tuple((axis, side) for axis in range(3) for side in (0, 1))
+
+
+def split_halo(seg_halo_zyx: np.ndarray, halo_lo: Sequence[int], halo_hi: Sequence[int]
+               ) -> tuple[np.ndarray, dict]:
+    """Split a block read with a one-voxel halo (``neu_morpho.halo.halo_region``) into
+    the block and ``{(axis, side): plane}`` for each face that has a neighbour."""
+    lo = np.asarray(halo_lo, dtype=np.int64)
+    hi = np.asarray(halo_hi, dtype=np.int64)
+    if ((lo > 1) | (hi > 1)).any():
+        raise ValueError(f"split_halo takes a halo of at most one voxel, got {tuple(lo)}/{tuple(hi)}")
+    shape = np.asarray(seg_halo_zyx.shape)
+    block = seg_halo_zyx[tuple(slice(int(a), int(n - b)) for a, b, n in zip(lo, hi, shape))]
+    planes = {}
+    for axis in range(3):
+        inner = [slice(int(a), int(n - b)) for a, b, n in zip(lo, hi, shape)]
+        if lo[axis]:
+            idx = list(inner); idx[axis] = 0
+            planes[(axis, 0)] = np.ascontiguousarray(seg_halo_zyx[tuple(idx)])
+        if hi[axis]:
+            idx = list(inner); idx[axis] = int(shape[axis]) - 1
+            planes[(axis, 1)] = np.ascontiguousarray(seg_halo_zyx[tuple(idx)])
+    return np.ascontiguousarray(block), planes
+
+
+def seam_targets(labels: np.ndarray, neighbours: dict) -> tuple[dict, dict]:
+    """Where each body's fragment must end on each block face, so that the neighbouring
+    block's fragment ends at the same point.
+
+    For a face with a neighbour, a body crosses the face where its own face slice and
+    the neighbour's plane both hold it: the **crossing window**. Both blocks see the
+    same two planes, so the window — and the deepest point of each of its connected
+    regions, found exactly as ``kimimaro`` finds a border target — is the same on both
+    sides. The old rule took each block's *own* face slice, and on anything but a
+    straight tube the two slices expose different discs, so the two fragments aimed at
+    different points and the seam join bridged them with a jog (measured 2.8 voxels on a
+    bent tube; 0 here).
+
+    Returns ``(face_targets, plane_points)`` keyed by body id: the target voxel in this
+    block for the tracer (the window point, on this block's face slice) and the vertex
+    the fragment ends at, half a voxel beyond it on the face plane, in block voxel
+    coordinates — identical for both blocks once the block origins are added.
+
+    Where the window's deepest point is a voxel this block's face slice does not hold
+    (a crossing only through voxel corners), the target is the slice's nearest voxel
+    to it; the plane point is still the shared one.
+    """
+    import cc3d
+    import edt
+    import kimimaro.skeletontricks
+
+    shape = np.asarray(labels.shape)
+    face_targets: dict[int, list] = {}
+    plane_points: dict[int, list] = {}
+    for (axis, side), plane in neighbours.items():
+        face_index = int(shape[axis]) - 1 if side else 0
+        own = np.take(labels, face_index, axis=axis)
+        if own.shape != plane.shape:
+            raise ValueError(f"neighbour plane for face {(axis, side)} has shape "
+                             f"{plane.shape}, the face has {own.shape}")
+        window = np.where((own == plane) & (own != 0), own, 0)
+        if not window.any():
+            continue
+        cc = cc3d.connected_components(np.ascontiguousarray(window), connectivity=8)
+        dt = edt.edt(cc, black_border=True, anisotropy=(1.0, 1.0))
+        found = kimimaro.skeletontricks.find_border_targets(
+            np.asfortranarray(dt, dtype=np.float32), np.asfortranarray(cc, dtype=np.uint32), 1.0, 1.0)
+        for cc_label, (u, v) in found.items():
+            u, v = int(u), int(v)
+            body = int(window[u, v])
+            if not body:
+                continue
+            tu, tv = u, v
+            if own[u, v] != body:                 # only the corners cross: nearest own voxel
+                cand = np.argwhere(own == body)
+                d = np.abs(cand - [u, v]).sum(axis=1)
+                tu, tv = (int(c) for c in cand[np.lexsort((cand[:, 1], cand[:, 0], d))[0]])
+            face_vox = np.zeros(3, dtype=np.int64)
+            plane_pt = np.zeros(3, dtype=np.float64)
+            others = [a for a in range(3) if a != axis]
+            face_vox[others] = (tu, tv)
+            plane_pt[others] = (u, v)
+            face_vox[axis] = face_index
+            plane_pt[axis] = face_index + (0.5 if side else -0.5)
+            face_targets.setdefault(body, []).append(face_vox)
+            plane_points.setdefault(body, []).append(plane_pt)
+    return ({b: np.array(p, dtype=np.int64).reshape(-1, 3) for b, p in face_targets.items()},
+            {b: np.array(p, dtype=np.float64).reshape(-1, 3) for b, p in plane_points.items()})
+
+
+def _place_seam_vertices(v, r, e, face_targets, plane_points):
+    """End the fragment at its seam points: the vertex at each face target (block
+    voxels) moves to the point on the face plane; if simplification left no vertex
+    there, the nearest one gets a new vertex attached at the point."""
+    v = np.asarray(v, dtype=np.float64).copy()
+    r = np.asarray(r, dtype=np.float64).copy()
+    e = np.asarray(e, dtype=np.int64).reshape(-1, 2).copy()
+    moved: set[int] = set()
+    for ft, pp in zip(np.asarray(face_targets, float), np.asarray(plane_points, float)):
+        d = np.linalg.norm(v - ft, axis=1)
+        j = int(np.argmin(d))
+        if d[j] == 0 and j not in moved:
+            v[j] = pp
+            moved.add(j)
+        else:
+            v = np.vstack([v, pp])
+            r = np.append(r, r[j])
+            e = np.vstack([e, [j, len(v) - 1]])
+    return v, r, e
 
 
 # --------------------------------------------------------------------------- #

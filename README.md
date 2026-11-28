@@ -12,7 +12,10 @@ so skeletons land in the same volume, metrics DB and run summary as the meshes.
   [`docs/skeletonization.md`](docs/skeletonization.md).
 - **Block-first**: each block is traced into per-body fragments, then each body's
   fragments are fused into one skeleton. A block is a bounded array, where a large body's
-  bounding box is not.
+  bounding box is not. Fragments meet without a seam: a block is read with a one-voxel
+  halo, both blocks derive the same seam point from the two planes either side of a
+  face, and each fragment ends at that vertex on the face plane, so fusion merges it
+  rather than bridging a gap.
 
 **Why a separate package.** Both tracers build on `kimimaro` and `dijkstra3d`, which are
 GPL-3.0-or-later, so this package is too. neu-morpho and the rest of

@@ -9,10 +9,12 @@ from dataclasses import dataclass
 class SkeletonConfig:
     """kimimaro params for **block-first** skeletonization (mirrors meshing).
 
-    Stage 1 skeletonizes each block's labels with ``fix_borders=True`` (kimimaro
-    then routes a skeleton through the centre of each block-face contact area, so
-    adjacent blocks' fragments meet at the seam); stage 2 welds a body's fragments
-    with ``join_close_components`` + ``postprocess``.
+    Stage 1 skeletonizes each block's labels with ``fix_borders=True``: the block is
+    read with a one-voxel halo, and where a body crosses a face both blocks derive the
+    same seam point from the face slice and the neighbour's plane, so their fragments
+    end at one shared vertex on the face plane (``skeletonize.seam_targets``); stage 2
+    welds a body's fragments by merging it, with ``join_close_components`` +
+    ``postprocess`` behind that as fallbacks.
 
     Block-first is what makes this memory-safe: the OOM risk in per-body cropping
     is the bounding-box **extent**, not the voxel count — a sparse arbor has a
@@ -80,14 +82,14 @@ class SkeletonConfig:
     pdrf_scale: float = 100000.0
     pdrf_exponent: int = 4
     dust_threshold: int = 50                  # kimimaro per-block dust, in VOXELS
-    fix_borders: bool = True                  # required for fragments to meet at block seams
+    fix_borders: bool = True                  # fragments end at shared seam vertices (see above)
     bbox_margin_vox: int = 2                  # pad the DB bbox when cropping a body
 
     # -- stage 2 fusion. Thresholds are in **nm** (vertices are physical nm). --
-    # join_radius_nm bounds the explicit seam-welding join. Block seams are ~1
-    # voxel wide by construction (fix_borders puts both fragments' endpoints at
-    # the centre of the contact area), so the default only needs to reach that
-    # far. Do NOT raise it to bridge segmentation splits: the join is a straight
+    # join_radius_nm bounds the explicit seam-welding join. With fix_borders the
+    # fragments already share their seam vertex and this join is a fallback (a seam
+    # the tracer could not reach), kept at seam scale. Do NOT raise it to bridge
+    # segmentation splits: the join is a straight
     # edge between the nearest vertex pair, so a wide radius invents cable that
     # never existed (measured: a 400 nm split doubled cable_length, 416 -> 858).
     #   None            -> auto, 2 x the largest voxel dimension (seam scale)
