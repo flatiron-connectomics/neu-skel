@@ -26,6 +26,14 @@ def _write_seg_zarr(path, vol):
     return {"backend": "zarr3", "path": path}
 
 
+def _block_frags(summary, body):
+    return [n for n in os.listdir(F.body_dir(summary["chunked_dir"], body)) if not n.startswith("s")]
+
+
+def _star_frags(summary, body):
+    return [n for n in os.listdir(F.body_dir(summary["chunked_dir"], body)) if n.startswith("s")]
+
+
 def _load(out_dir, body):
     from osteoid import Skeleton
     with open(os.path.join(out_dir, str(body)), "rb") as f:
@@ -33,6 +41,8 @@ def _load(out_dir, body):
 
 
 VS = (8.0, 8.0, 8.0)
+#: seam settings that fit the 32-voxel test blocks (the defaults need ~80+)
+SMALL_SEAMS = dict(seam_halo_vox=8, seam_zone_vox=4, seam_star_context_vox=8, seam_hysteresis_vox=2)
 
 
 def _volume():
@@ -44,7 +54,7 @@ def _volume():
 
 
 def _cfg():
-    return SkeletonConfig(anisotropy=VS, skeleton_scale=0, block_shape=(32, 32, 32),
+    return SkeletonConfig(anisotropy=VS, skeleton_scale=0, block_shape=(32, 32, 32), **SMALL_SEAMS,
                           const=30.0, dust_threshold=0,
                           postprocess_dust_nm=0.0, postprocess_tick_nm=0.0)
 
@@ -61,9 +71,10 @@ def test_skeletonize_end_to_end(tmp_path):
     assert summary["num_blocks"] == 3
     assert summary["status_counts"].get("written") == 2
 
-    # the spanning body produced one fragment per block...
-    assert len(os.listdir(F.body_dir(summary["chunked_dir"], 7))) == 3
-    assert len(os.listdir(F.body_dir(summary["chunked_dir"], 9))) == 1
+    # the spanning body produced one fragment per block, and the stars around the two
+    # internal faces re-traced the zone between them...
+    assert len(_block_frags(summary, 7)) == 3 and len(_star_frags(summary, 7)) > 0
+    assert len(_block_frags(summary, 9)) == 1 and len(_star_frags(summary, 9)) == 0
 
     # ...and fused into a single connected skeleton over the full z extent.
     rod = _load(out_dir, 7)
@@ -199,8 +210,8 @@ def _arbor_with_twigs():
     """A trunk with short lateral twigs and a detached speck of the same label."""
     vol = np.zeros((96, 48, 48), np.uint64)
     vol[4:92, 22:26, 22:26] = 7                      # trunk
-    for z in (20, 40, 60, 80):                       # short twigs -> tick fodder
-        vol[z:z + 2, 26:34, 23:25] = 7
+    for z in (20, 40, 60, 80):                       # short twigs -> tick fodder (14 voxels:
+        vol[z:z + 2, 26:40, 23:25] = 7               # longer than the tracer's min_length)
     vol[50:52, 40:42, 40:42] = 7                     # detached speck -> dust fodder
     return vol
 
@@ -214,7 +225,7 @@ def test_default_tick_threshold_runs():
     """The shipped (non-zero) tick default runs through postprocess, whose compiled
     remove_ticks rejects int64 edges and float64 vertices."""
     # 32 nm voxels so the ~88-voxel trunk (2816 nm) clears any sane dust default
-    cfg = SkeletonConfig(anisotropy=(32.0, 32.0, 32.0), block_shape=(32, 32, 32),
+    cfg = SkeletonConfig(anisotropy=(32.0, 32.0, 32.0), block_shape=(32, 32, 32), **SMALL_SEAMS,
                          const=30.0, dust_threshold=0)
     assert cfg.postprocess_tick_nm > 0          # zero would skip remove_ticks entirely
 
@@ -317,8 +328,9 @@ def test_op_reports_fusion_stats(tmp_path):
     fs = summary["fusion_stats"]
     assert fs["n_bodies"] == 1
     assert fs["dust_comps_dropped"] >= 1 and fs["tick_branches_removed"] >= 1
-    # seams are welded at a shared vertex, so no cable is inferred for them
-    assert fs["inferred_cable_fraction"] == 0 and fs["bodies_multi_component"] == 0
+    # pieces weld at shared vertices; the seam join is only a fallback (here one handover
+    # of a 2-voxel twig at a block edge missed by a voxel and a half: 12 nm of 734)
+    assert fs["inferred_cable_fraction"] < 0.02 and fs["bodies_multi_component"] == 0
 
     import json
     rows = [json.loads(ln) for ln in open(stats_path)]
@@ -361,7 +373,7 @@ def test_neutu_tracer_end_to_end_welds_a_spanning_body_with_nm_radii(tmp_path):
     out_dir = summary["out_dir"]
     assert summary["num_blocks"] == 3
     assert summary["status_counts"].get("written") == 2
-    assert len(os.listdir(F.body_dir(summary["chunked_dir"], 7))) == 3
+    assert len(_block_frags(summary, 7)) == 3
 
     rod = _load(out_dir, 7)
     assert len(rod.components()) == 1, (

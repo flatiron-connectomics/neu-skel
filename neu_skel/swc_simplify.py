@@ -59,7 +59,7 @@ PRESERVE_JUNCTIONS = True
 # --------------------------------------------------------------------------- #
 # step 2: radius-adaptive node placement
 # --------------------------------------------------------------------------- #
-def region_sample(vertices, radii, edges, preserve_junctions=PRESERVE_JUNCTIONS):
+def region_sample(vertices, radii, edges, preserve_junctions=PRESERVE_JUNCTIONS, protect=None):
     """Drop every node that sits strictly inside a larger kept node's ball.
 
     Returns ``(vertices, radii, edges)`` reindexed onto the survivors.
@@ -83,12 +83,12 @@ def region_sample(vertices, radii, edges, preserve_junctions=PRESERVE_JUNCTIONS)
     e = np.asarray(edges, dtype=int).reshape(-1, 2)
     n = len(v)
     if n == 0:
-        return v, r, e
+        return (v, r, e) if protect is None else (v, r, e, np.zeros(0, bool))
 
-    protected = np.zeros(n, dtype=bool)
+    protected = np.zeros(n, dtype=bool) if protect is None else np.asarray(protect, bool).copy()
     if preserve_junctions and len(e):
         deg = np.bincount(e.ravel(), minlength=n)
-        protected = (deg >= 3) | (deg == 1)
+        protected |= (deg >= 3) | (deg == 1)
 
     tree = cKDTree(v)
     kept = np.zeros(n, dtype=bool)
@@ -115,6 +115,8 @@ def region_sample(vertices, radii, edges, preserve_junctions=PRESERVE_JUNCTIONS)
         inside = inside[~kept[inside] & ~protected[inside]]
         dropped[inside] = True
 
+    if protect is not None:
+        return (*_contract(v, r, e, kept), np.asarray(protect, bool)[kept])
     return _contract(v, r, e, kept)
 
 
@@ -175,8 +177,9 @@ def _contract(v, r, e, kept):
 # step 3: radius-aware simplification to a fixpoint
 # --------------------------------------------------------------------------- #
 def optimal_downsample(vertices, radii, edges, *, radius_scale=RADIUS_SCALE,
-                       distance_scale=DISTANCE_SCALE, max_rounds=100):
-    """Iterate NeuTu's ``suboptimalDownsample`` until no node is removed."""
+                       distance_scale=DISTANCE_SCALE, max_rounds=100, protect=None):
+    """Iterate NeuTu's ``suboptimalDownsample`` until no node is removed. A ``protect``ed
+    node is never removed or moved."""
     v = np.asarray(vertices, dtype=float).copy()
     r = np.asarray(radii, dtype=float).copy()
     e = np.asarray(edges, dtype=int).reshape(-1, 2)
@@ -186,20 +189,21 @@ def optimal_downsample(vertices, radii, edges, *, radius_scale=RADIUS_SCALE,
     parent, children, roots = _root_forest(len(v), e, r)
     alive = np.ones(len(v), dtype=bool)
     weight = np.ones(len(v), dtype=float)
+    fixed = np.zeros(len(v), bool) if protect is None else np.asarray(protect, bool)
 
     for _ in range(max_rounds):
         removed = 0
         # children-before-parents, so a node is judged against a parent that has
         # already absorbed everything below it this round
         for tn in _postorder(roots, children):
-            if not alive[tn] or parent[tn] < 0:
+            if not alive[tn] or parent[tn] < 0 or fixed[tn]:
                 continue
             p = parent[tn]
             if not alive[p]:
                 continue
             option = _decide(tn, p, v, r, parent, children, alive,
                              radius_scale, distance_scale)
-            if option is None:
+            if option is None or (fixed[p] and option in ("child", "weighted")):
                 continue
             if option == "child":
                 v[p], r[p] = v[tn], r[tn]
@@ -316,13 +320,18 @@ def _postorder(roots, children):
     return order
 
 
-def simplify(vertices, radii, edges, *, preserve_junctions=PRESERVE_JUNCTIONS, **kw):
-    """The full reduction: region-sample, then downsample.
+def simplify(vertices, radii, edges, *, preserve_junctions=PRESERVE_JUNCTIONS, protect=None,
+             **kw):
+    """The full reduction: region-sample, then downsample. Nodes flagged in ``protect``
+    (a boolean per vertex) survive both, unmoved: the seam re-trace's handover points.
 
     Branch *count* is not this module's problem — it is settled during tracing, by
     ``neutu_trace``'s un-invalidated-length test. A geometric post-hoc pruner lost to
     that test (docs/skeletonization.md, ``min_length``).
     """
-    v, r, e = region_sample(vertices, radii, edges,
-                            preserve_junctions=preserve_junctions)
-    return optimal_downsample(v, r, e, **kw)
+    if protect is None:
+        v, r, e = region_sample(vertices, radii, edges, preserve_junctions=preserve_junctions)
+        return optimal_downsample(v, r, e, **kw)
+    v, r, e, keep = region_sample(vertices, radii, edges, preserve_junctions=preserve_junctions,
+                                  protect=protect)
+    return optimal_downsample(v, r, e, protect=keep, **kw)

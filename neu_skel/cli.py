@@ -16,8 +16,9 @@ of the three. An explicit --allowlist is not copied into W: pass it to both comm
 --meshed-bodies, which takes the bodies that have a mesh at --dst.
 ``neu-morpho progress W`` and ``neu-morpho run-report W`` cover the skel stage too.
 
-The skel stage has two phases, fragments per (body, block) and then one skeleton fused
-per body, with its own manifest; a re-run reuses the fragments already on disk.
+The skel stage has these phases, with its own manifest: fragments per (body, block); with
+--seams retrace (the default), two passes re-tracing the zone around the block faces;
+then one skeleton fused per body. A re-run reuses the fragments already on disk.
 """
 
 from __future__ import annotations
@@ -58,6 +59,21 @@ def build_parser() -> argparse.ArgumentParser:
                         "cheaper in memory, which matters only if a component exceeds "
                         "SkeletonConfig.neutu_edge_max_gb (see docs/skeletonization.md)")
 
+    p.add_argument("--seams", default="retrace", choices=("retrace", "plane"),
+                   help="how skeletons cross block faces (default retrace): blocks cut back "
+                        "short of their faces and the zone around them re-traced by "
+                        "corner-centred pieces; 'plane' is the older shared-vertex rule, "
+                        "cheaper, but it zigzags where a neurite runs along a face. See "
+                        "SkeletonConfig for the time and memory each setting costs")
+    p.add_argument("--seam-halo", type=int, default=48, metavar="VOX",
+                   help="--seams retrace: context each block is traced with (default 48)")
+    p.add_argument("--seam-zone", type=int, default=24, metavar="VOX",
+                   help="--seams retrace: half-width of the re-traced zone (default 24)")
+    p.add_argument("--seam-context", type=int, default=48, metavar="VOX",
+                   help="--seams retrace: context of the first star pass (default 48)")
+    p.add_argument("--seam-hysteresis", type=int, default=8, metavar="VOX",
+                   help="--seams retrace: block-trace pieces never this much deeper than "
+                        "the zone are left to the zone trace (default 8; 0 disables)")
     p.add_argument("--roi", help="z0,y0,x0,z1,y1,x1 voxels, at --roi-scale")
     p.add_argument("--roi-scale", type=int, default=None,
                    help="scale the --roi values are given in; required with --roi")
@@ -144,7 +160,7 @@ def _run(args) -> int:
             limit_bodies=args.limit_bodies, metrics_db=not args.no_metrics_db,
             max_consecutive_failures=args.max_consecutive_failures,
             resume=not args.no_resume,
-            extra={"tracer": args.tracer, "neutu_cost": args.neutu_cost})
+            extra={"tracer": args.tracer, "neutu_cost": args.neutu_cost, **_seam_settings(args)})
     except ValueError as e:
         raise SystemExit(str(e)) from None
     if args.meshed_bodies:
@@ -157,7 +173,7 @@ def _run(args) -> int:
         return 0
 
     runners = {"skel": functools.partial(run_stage, tracer=args.tracer,
-                                         neutu_cost=args.neutu_cost)}
+                                         neutu_cost=args.neutu_cost, **_seam_settings(args))}
     if args.serial:
         summary = pipeline.run(plan, runners=runners)
     else:
@@ -173,6 +189,12 @@ def _run(args) -> int:
                     summary["n_failed_bodies"])
         return 0
     return 1 if summary["n_failed_bodies"] else 0
+
+
+def _seam_settings(args) -> dict:
+    """The --seams options as SkeletonConfig fields."""
+    return {"seams": args.seams, "seam_halo_vox": args.seam_halo, "seam_zone_vox": args.seam_zone,
+            "seam_star_context_vox": args.seam_context, "seam_hysteresis_vox": args.seam_hysteresis}
 
 
 def _meshed_allowlist(plan, *, write: bool) -> str:

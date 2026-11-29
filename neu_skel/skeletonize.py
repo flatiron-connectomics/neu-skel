@@ -93,23 +93,29 @@ def skeletonize_block(seg_block_zyx: np.ndarray, block_origin_vox_zyx: Sequence[
 
 
 def _label_boxes(labels):
-    """Per-label bounding box and voxel count, in **one pass** over the block.
+    """Per-label bounding box and voxel count, in **one pass** over the block:
+    ``{label: (lo, hi, count)}``.
 
     Doing this per label costs a full-array scan each time, and a 256^3 block holds
     ~1000 allowlisted labels — measured at 561 s for the block versus 72 s when each
-    label is cropped to its own extent first.
+    label is cropped to its own extent first. Renumbering then ``find_objects`` keeps
+    the memory at one compact copy of the array, where listing every labelled voxel's
+    index would cost 24 bytes per voxel (5 GB for a dense 608^3 read).
     """
-    idx = np.argwhere(labels != 0)
-    if not len(idx):
+    import fastremap
+    from scipy import ndimage
+
+    if not labels.any():
         return {}
-    vals = labels[idx[:, 0], idx[:, 1], idx[:, 2]]
-    order = np.argsort(vals, kind="stable")
-    vals = vals[order]
-    idx = idx[order]
-    bounds = np.flatnonzero(np.diff(vals)) + 1
+    compact, remap = fastremap.renumber(np.ascontiguousarray(labels), preserve_zero=True, in_place=False)
+    counts = np.bincount(compact.reshape(-1))
+    slices = ndimage.find_objects(compact)
     out = {}
-    for part, lab in zip(np.split(idx, bounds), vals[np.concatenate(([0], bounds))]):
-        out[int(lab)] = (part.min(0), part.max(0) + 1, len(part))
+    for lab, new in remap.items():
+        if lab == 0 or slices[new - 1] is None:
+            continue
+        sl = slices[new - 1]
+        out[int(lab)] = (np.array([x.start for x in sl]), np.array([x.stop for x in sl]), int(counts[new]))
     return out
 
 

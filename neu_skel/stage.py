@@ -1,6 +1,8 @@
 """The skeleton stage: block-first, two-stage skeletonization orchestrated with blockrun.
 
     stage 1 "skel-chunk" : block_map over non-empty blocks -> per-(body,block) fragments
+    "skel-star0/1"       : seams="retrace" only: the even, then the odd stars re-trace
+                           the zone around the block faces -> per-(body,star) fragments
     stage 2 "skel-fuse"  : block_map over bodies (from fragments) -> precomputed skeletons
 
 Deliberately the same shape as ``neu_morpho.ops.meshify``: a manifest with two groups
@@ -40,14 +42,32 @@ from neu_morpho.ops.manifest import (FAILED, FailureBreaker, check_grid,
                                      write_failures)
 from neu_morpho.precomputed import write_body_skeleton, write_skeleton_info
 
+from . import seams as _seams
 from .config import SkeletonConfig
 from .skeletonize import fuse_body, fusion_stats_summary, skeletonize_block, split_halo
 
 logger = logging.getLogger(__name__)
 
-#: Voxels of each neighbouring block read with a block: the plane beyond each face, from
-#: which both blocks derive the same seam point (``skeletonize.seam_targets``).
+#: seams="plane": voxels of each neighbouring block read with a block, the plane beyond
+#: each face, from which both blocks derive the same seam point (``seam_targets``).
 SEAM_HALO = 1
+
+
+def _ends_path(seams_dir: str, kind: str, index) -> str:
+    import os
+    return os.path.join(seams_dir, f"{kind}_{index[0]}_{index[1]}_{index[2]}.npz")
+
+
+def _write_star_fragment(chunked_dir: str, body_id: int, index, skel, fmt: str) -> None:
+    """A star's fragment beside the body's block fragments, named ``s<z>_<y>_<x>``, so
+    stage 2 reads both."""
+    import os
+    path = os.path.join(_frag.body_dir(chunked_dir, body_id), f"s{index[0]}_{index[1]}_{index[2]}.{fmt}")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(skel.to_precomputed())
+    os.replace(tmp, path)
 
 
 # --------------------------------------------------------------------------- #
@@ -62,7 +82,7 @@ def _chunk_block(block, *, seg_spec: dict, chunked_dir: str, cfg: SkeletonConfig
     from neu_vol.backends.base import open_backend
     from neu_vol.retry import with_retry
 
-    backend = open_backend(seg_spec)
+    backend = with_retry(lambda: open_backend(seg_spec), label="skel open source")
     read, halo_lo, halo_hi = halo_region(block.region, backend.shape, SEAM_HALO)
     seg_halo = with_retry(lambda: backend.read_region(read),
                           label=f"skel block {block.index}")  # block + halo, skeleton scale
@@ -73,6 +93,79 @@ def _chunk_block(block, *, seg_spec: dict, chunked_dir: str, cfg: SkeletonConfig
     for body_id, skel in skels.items():
         _frag.write_skel_fragment(chunked_dir, body_id, block.index, skel, cfg.fragment_format)
     return (block.index, "written" if skels else "empty")
+
+
+def _chunk_block_retrace(block, *, seg_spec: dict, chunked_dir: str, seams_dir: str,
+                         cfg: SkeletonConfig, allow: set[int] | None, grid,
+                         level_origin_nm: Sequence[float] = (0.0, 0.0, 0.0)) -> tuple:
+    """seams="retrace": trace one block on block + ``seam_halo_vox``, cut back short of its
+    faces; write the fragments and the block's cut points (``neu_skel.seams``)."""
+    from neu_morpho.halo import halo_region
+    from neu_vol.backends.base import open_backend
+    from neu_vol.retry import with_retry
+
+    backend = with_retry(lambda: open_backend(seg_spec), label="skel open source")
+    read, _, _ = halo_region(block.region, backend.shape, cfg.seam_halo_vox)
+    labels = with_retry(lambda: backend.read_region(read), label=f"skel block {block.index}")
+    read_lo = np.array([r.start for r in read])
+    lo = np.array([s.start for s in block.region])
+    hi = np.array([s.stop for s in block.region])
+    inner = labels[tuple(slice(int(a), int(b)) for a, b in zip(lo - read_lo, hi - read_lo))]
+    present = np.unique(inner)
+    present = present[present != 0]
+    if allow is not None:
+        present = present[np.isin(present, np.array(sorted(allow), dtype=present.dtype))]
+    frags, ends, cover = _seams.trace_block(labels, read_lo, lo, hi, block.index, grid, cfg,
+                                                 [int(b) for b in present], level_origin_nm)
+    for body_id, skel in frags.items():
+        _frag.write_skel_fragment(chunked_dir, body_id, block.index, skel, cfg.fragment_format)
+    _seams.write_ends(_ends_path(seams_dir, "b", block.index), ends, cover)
+    return (block.index, "written" if frags else "empty")
+
+
+def _trace_one_star(index, *, seg_spec: dict, chunked_dir: str, seams_dir: str,
+                    cfg: SkeletonConfig, allow: set[int] | None, grid,
+                    level_origin_nm: Sequence[float] = (0.0, 0.0, 0.0)) -> tuple:
+    """Re-trace one star's zone, ending at the cut points it owns: the blocks' around it,
+    and for an odd star its even neighbours'."""
+    import os
+
+    from neu_vol.backends.base import open_backend
+    from neu_vol.retry import with_retry
+
+    index = tuple(int(i) for i in index)
+    backend = with_retry(lambda: open_backend(seg_spec), label="skel open source")
+    shape = np.asarray(backend.shape)
+    colour = _seams.star_colour(index)
+    box_lo, box_hi = _seams.star_box(index, cfg.block_shape, shape)
+    grow = cfg.seam_star_context_vox if colour == 0 else _seams.zone_pad(cfg)
+    rlo, rhi = np.maximum(box_lo - grow, 0), np.minimum(box_hi + grow, shape)
+    tables, cover = [], {}
+    for b in _seams.star_blocks(index, grid):
+        path = _ends_path(seams_dir, "b", b)
+        if not os.path.exists(path):
+            continue                                  # an unoccupied block: nothing there
+        t = _seams.read_ends(path)
+        tables.append(_seams.select(t, np.all(t["star"] == index, axis=1)))
+        _seams.merge_cover(cover, _seams.read_cover(path))
+    if colour == 1:
+        for a in range(3):
+            for step in (-1, 1):
+                n = list(index)
+                n[a] += step
+                path = _ends_path(seams_dir, "s", n)
+                if os.path.exists(path):
+                    t = _seams.read_ends(path)
+                    tables.append(_seams.select(t, np.all(t["star"] == index, axis=1)))
+    labels = with_retry(lambda: backend.read_region(tuple(slice(int(a), int(b)) for a, b in zip(rlo, rhi))),
+                        label=f"skel star {index}")
+    frags, handed = _seams.trace_star(labels, rlo, index, grid, cfg, _seams.concat(tables), cover,
+                                      allow, level_origin_nm)
+    for body_id, skel in frags.items():
+        _write_star_fragment(chunked_dir, body_id, index, skel, cfg.fragment_format)
+    if colour == 0:
+        _seams.write_ends(_ends_path(seams_dir, "s", index), handed)
+    return (index, "written" if frags else "empty")
 
 
 def _fuse_one_body(body_id: int, *, chunked_dir: str, out_dir: str,
@@ -127,7 +220,7 @@ def skeletonize_segments(
     db_path: str | None = None,
     fusion_stats_path: str | None = None,
     max_consecutive_failures: int = 10,
-    stages: Sequence[str] = ("skel-chunk", "skel-fuse"),
+    stages: Sequence[str] = ("skel-chunk", "skel-star", "skel-fuse"),
     client: Any | None = None,
     npartitions: int | None = None,
     resume: bool = True,
@@ -187,7 +280,13 @@ def skeletonize_segments(
     # Fragments and manifest in the POSIX work dir (see meshify) — they no longer
     # share dst's fate, so the driver's resume guard covers the stale case.
     chunked_dir = out.skel_chunked_dir or out.work("skel_chunked")
+    seams_dir = out.work("skel_seams")
     progress = out.progress_path or out.work("progress.skel.jsonl")
+    retrace = cfg.seams == "retrace"
+    if retrace:
+        _seams.check_config(cfg)
+    elif cfg.seams != "plane":
+        raise ValueError(f"seams must be 'retrace' or 'plane', got {cfg.seams!r}")
 
     manifest = Manifest(progress)
     manifest.load() if resume else manifest.reset()
@@ -198,10 +297,16 @@ def skeletonize_segments(
     chunk_todo = ([b for b in blocks
                    if not (resume and is_complete(manifest, "skel-chunk", b.index))]
                   if "skel-chunk" in stages else [])
+    seam_settings = ({"seams": "retrace", "seam_halo_vox": cfg.seam_halo_vox,
+                      "seam_zone_vox": cfg.seam_zone_vox,
+                      "seam_star_context_vox": cfg.seam_star_context_vox,
+                      "seam_hysteresis_vox": cfg.seam_hysteresis_vox} if retrace
+                     else {"seams": "plane" if cfg.fix_borders else "none"})
     check_grid(manifest, "skel-chunk",
-               grid_record(cfg.block_shape, cfg.anisotropy, tracer=str(cfg.tracer),
-                           seams="plane" if cfg.fix_borders else "none"),
+               grid_record(cfg.block_shape, cfg.anisotropy, tracer=str(cfg.tracer), **seam_settings),
                stage="skel", progress_path=progress, record=bool(chunk_todo))
+    if chunk_todo and not any(is_complete(manifest, "skel-chunk", b.index) for b in blocks):
+        _clear_fragment_store(chunked_dir, seams_dir)
     check_selection(manifest, "skel-chunk", allow, stage="skel", progress_path=progress,
                     record=bool(chunk_todo))
 
@@ -220,11 +325,32 @@ def skeletonize_segments(
         if "skel-chunk" in stages:
             # Stage 1 is deliberately NOT fault-isolated: see neu_morpho.ops.manifest.
             todo = chunk_todo
-            worker = functools.partial(_chunk_block, seg_spec=seg_spec,
-                                       chunked_dir=chunked_dir, cfg=cfg, allow=allow,
-                                       level_origin_nm=tuple(map(float, level_origin_nm)))
+            origin = tuple(map(float, level_origin_nm))
+            if retrace:
+                worker = functools.partial(_chunk_block_retrace, seg_spec=seg_spec,
+                                           chunked_dir=chunked_dir, seams_dir=seams_dir, cfg=cfg,
+                                           allow=allow, grid=grid_shape, level_origin_nm=origin)
+            else:
+                worker = functools.partial(_chunk_block, seg_spec=seg_spec,
+                                           chunked_dir=chunked_dir, cfg=cfg, allow=allow,
+                                           level_origin_nm=origin)
             block_map(todo, worker, client=client, npartitions=npartitions,
                       on_result=lambda r: manifest.record("skel-chunk", r))
+
+        if retrace and "skel-star" in stages:
+            roi_blocks = [b.index for b in _roi.filter_blocks(iter_blocks(shape, cfg.block_shape), roi)]
+            stars = _seams.plan_stars([b.index for b in blocks], roi_blocks, grid_shape,
+                                        cfg.block_shape, shape)
+            for colour in (0, 1):
+                group = f"skel-star{colour}"
+                todo = [st for st in stars if _seams.star_colour(st) == colour
+                        and not (resume and is_complete(manifest, group, st))]
+                worker = functools.partial(_trace_one_star, seg_spec=seg_spec,
+                                           chunked_dir=chunked_dir, seams_dir=seams_dir, cfg=cfg,
+                                           allow=allow, grid=grid_shape,
+                                           level_origin_nm=tuple(map(float, level_origin_nm)))
+                block_map(todo, worker, client=client, npartitions=npartitions,
+                          on_result=lambda r, g=group: manifest.record(g, r))
 
         if "skel-fuse" in stages:
             bodies = _frag.list_bodies(chunked_dir)
@@ -276,7 +402,7 @@ def skeletonize_segments(
             logger.warning("skel-fuse: %d bodies failed and were skipped -> %s "
                            "(re-run to retry them)", len(failures), failures_path)
 
-    return {"out_dir": out_dir, "chunked_dir": chunked_dir, "num_blocks": len(blocks),
+    out_summary = {"out_dir": out_dir, "chunked_dir": chunked_dir, "num_blocks": len(blocks),
             "num_bodies_fused": fused,
             "status_counts": group_counts(manifest, "skel-fuse"),
             "chunk_counts": group_counts(manifest, "skel-chunk"),
@@ -285,14 +411,32 @@ def skeletonize_segments(
             "fusion_stats": fusion_stats_summary(fusion_stats),
             "fusion_stats_path": fusion_stats_path if fusion_stats else None,
             "progress_path": progress}
+    if retrace:
+        out_summary["star_counts"] = {g: group_counts(manifest, g) for g in ("skel-star0", "skel-star1")}
+    return out_summary
+
+
+def _clear_fragment_store(*dirs: str) -> None:
+    """A fresh stage 1 (nothing done in the manifest) starts from empty stores: fragments
+    left by an earlier run on another grid or seam rule would otherwise be fused in.
+    The stores are this stage's scratch."""
+    import os
+    import shutil
+
+    for d in dirs:
+        if os.path.isdir(d) and os.listdir(d):
+            logger.warning("skel-chunk: fresh start, clearing the old store %s", d)
+            shutil.rmtree(d)
 
 
 def run_stage(plan, client, allowlist, *, tracer: str | None = None,
-              neutu_cost: str | None = None) -> dict:
+              neutu_cost: str | None = None, **settings) -> dict:
     """The ``skel`` stage of a :mod:`neu_morpho.pipeline` plan; a pipeline stage runner.
 
     Reads the plan's ``skel`` scale, ROI, block shape, occupancy filter and metrics DB;
-    ``tracer`` / ``neutu_cost`` default to :class:`SkeletonConfig`'s.
+    ``tracer`` / ``neutu_cost`` default to :class:`SkeletonConfig`'s, and ``settings`` set
+    any other of its fields (the CLI passes ``seams`` and ``seam_*``); ``None`` keeps the
+    default.
     """
     from neu_vol import scale_spec
 
@@ -300,7 +444,8 @@ def run_stage(plan, client, allowlist, *, tracer: str | None = None,
     defaults = SkeletonConfig()
     cfg = SkeletonConfig(skeleton_scale=s.index, block_shape=plan.block,
                          anisotropy=s.voxel_size, tracer=tracer or defaults.tracer,
-                         neutu_cost=neutu_cost or defaults.neutu_cost)
+                         neutu_cost=neutu_cost or defaults.neutu_cost,
+                         **{k: v for k, v in settings.items() if v is not None})
     return skeletonize_segments(
         scale_spec(plan.src, s.index), OutputConfig(dst=plan.dst, work_dir=plan.work_dir),
         cfg, allowlist=allowlist, roi=plan.rois["skel"],

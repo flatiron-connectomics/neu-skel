@@ -43,6 +43,8 @@ def _two_body_volume():
 
 
 SKEL_CFG = dict(anisotropy=(8.0, 8.0, 8.0), block_shape=(16, 16, 16), const=30.0,
+                # seam settings that fit 16-voxel blocks (the defaults need ~80+)
+                seam_halo_vox=4, seam_zone_vox=1, seam_star_context_vox=4, seam_hysteresis_vox=0,
                 dust_threshold=0, postprocess_dust_nm=0.0, postprocess_tick_nm=0.0)
 
 
@@ -191,7 +193,7 @@ def test_stage1_block_failure_aborts(tmp_path, monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("block failure")
 
-    monkeypatch.setattr(importlib.import_module("neu_skel.stage"), "skeletonize_block", boom)
+    monkeypatch.setattr(importlib.import_module("neu_skel.seams"), "trace_block", boom)
     with pytest.raises(RuntimeError, match="block failure"):
         skeletonize_segments(src, out, SkeletonConfig(**SKEL_CFG), stages=("skel-chunk",),
                              client=None)
@@ -199,13 +201,13 @@ def test_stage1_block_failure_aborts(tmp_path, monkeypatch):
 
 def test_stage1_progress_before_an_abort_is_durable(tmp_path, monkeypatch):
     """Blocks recorded before a crash are not redone on resume."""
-    mod = importlib.import_module("neu_skel.stage")
+    mod = importlib.import_module("neu_skel.seams")
 
     src = _write_seg_zarr(str(tmp_path / "seg.zarr"), _three_body_volume())
     out = OutputConfig(dst=str(tmp_path / "out" / "segmentation"), work_dir=str(tmp_path / "out"))
     cfg = SkeletonConfig(**SKEL_CFG)
 
-    real = mod.skeletonize_block
+    real = mod.trace_block
     seen = {"n": 0}
 
     def boom_after_three(*a, **k):
@@ -214,7 +216,7 @@ def test_stage1_progress_before_an_abort_is_durable(tmp_path, monkeypatch):
             raise RuntimeError("dies partway")
         return real(*a, **k)
 
-    monkeypatch.setattr(mod, "skeletonize_block", boom_after_three)
+    monkeypatch.setattr(mod, "trace_block", boom_after_three)
     with pytest.raises(RuntimeError):
         skeletonize_segments(src, out, cfg, stages=("skel-chunk",), client=None)
 
@@ -226,7 +228,7 @@ def test_stage1_progress_before_an_abort_is_durable(tmp_path, monkeypatch):
         retried["n"] += 1
         return real(*a, **k)
 
-    monkeypatch.setattr(mod, "skeletonize_block", counting)
+    monkeypatch.setattr(mod, "trace_block", counting)
     resumed = skeletonize_segments(src, out, cfg, stages=("skel-chunk",), client=None)
     # 8 blocks total; the 3 recorded before the crash are not redone
     assert retried["n"] == 5

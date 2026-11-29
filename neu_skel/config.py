@@ -82,7 +82,32 @@ class SkeletonConfig:
     pdrf_scale: float = 100000.0
     pdrf_exponent: int = 4
     dust_threshold: int = 50                  # kimimaro per-block dust, in VOXELS
-    fix_borders: bool = True                  # fragments end at shared seam vertices (see above)
+    fix_borders: bool = True                  # seams="plane": fragments end at shared seam vertices
+
+    # -- block seams (neu_skel.seams). All in VOXELS at the skeleton scale. ---------
+    # "retrace": blocks traced with a halo and cut back short of their faces; the zone
+    # around the faces re-traced by "stars" (one per block corner, two passes) ending at
+    # the cut points. "plane": the older rule, one shared vertex per crossing on the face
+    # plane, which zigzags and leaves stubs where a neurite runs along a face.
+    # Cost of "retrace" vs "plane" on the same block grid: stage 1 reads and traces
+    # (block + 2*halo)^3 instead of block^3, and the two star passes add about half a
+    # stage 1 again. Measured: ~3.8x the skeleton time at 512^3 blocks.
+    seams: str = "retrace"
+    # Context each block is traced with. Larger: cleaner cut points, more voxels per
+    # block (512^3 blocks: 48 -> 1.7x the voxels, 96 -> 2.3x). 48 was as good as 96.
+    seam_halo_vox: int = 48
+    # Half-width of the re-traced zone. It must keep a block's cut points out of the
+    # face's influence; 24 (384 nm at 16 nm) removed the artefacts. Must stay well under
+    # half a block (checked).
+    seam_zone_vox: int = 24
+    # Context an even star sees past its box, where it hands cut points to odd stars.
+    # 48 beat 24 slightly; it grows each even star's read by that much on every side.
+    seam_star_context_vox: int = 48
+    # A piece of block trace that never gets this much deeper than the zone boundary
+    # is left to the star (a neurite skimming the boundary otherwise gets two parallel
+    # strands). 8 took windings from 11 to 1 on 50 crops; 0 disables. Each star then
+    # traces hysteresis + 8 voxels past its zone instead of 6.
+    seam_hysteresis_vox: int = 8
     bbox_margin_vox: int = 2                  # pad the DB bbox when cropping a body
 
     # -- stage 2 fusion. Thresholds are in **nm** (vertices are physical nm). --
