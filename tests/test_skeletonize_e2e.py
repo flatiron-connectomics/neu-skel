@@ -245,8 +245,9 @@ def test_the_fusion_chain_keeps_uint32_edges_and_float32_vertices():
 
 @pytest.mark.parametrize("tick_nm", [0.0, 1000.0])
 def test_fuse_body_matches_kimimaro_postprocess(tick_nm):
-    """`fuse_body` inlines postprocess's steps (for the seam join and per-step stats),
-    so it must give the same skeleton as stock `kimimaro.postprocess`."""
+    """`fuse_body` follows postprocess's steps with neu_skel.post, so on an arbor where
+    kimimaro's tick removal does not split anything the two must agree (where it does,
+    see tests/test_post.py)."""
     import kimimaro
 
     from neu_skel.skeletonize import join_radius_nm, normalize_dtypes

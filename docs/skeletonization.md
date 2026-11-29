@@ -197,6 +197,20 @@ fusion's tick filter had to remove. `fuse_body` still joins seams **before**
 removing ticks — the fallback join (`join_radius_nm`, seam scale) covers a seam
 the tracer could not reach, and ticks removed first would amputate it.
 
+### Fusion's post-processing is `neu_skel.post`, not `kimimaro.post`
+
+`kimimaro.post.remove_ticks` cuts connected skeletons apart. After removing a tick
+it re-forms the path through the branch point it hung from and marks that path as a
+tip path even when both its ends are branch points; a stretch between two branch
+points shorter than the threshold is then removed as a tick. On 50 real 160³ crops at
+16 nm, the seam-free trace of one connected neurite came out of tick removal in up to
+**10** pieces, and of 40 random trees kimimaro split **21**; on the other 19
+`post.remove_ticks` gives the identical edge set (`tests/test_post.py`). Every
+skeleton fused with kimimaro's tick removal can carry these breaks. Dust, loops and
+both joins were ported alongside so fusion depends on no compiled post-processing;
+the joins differ from kimimaro's in one way: a component pair can join through any
+vertex pair whose gap qualifies, not only through their single nearest pair.
+
 ## Things established as wrong — do not re-derive
 
 - **"NeuTu's larger radii are what fills better" is false.** Its median radius

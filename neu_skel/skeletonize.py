@@ -338,17 +338,10 @@ def join_radius_nm(cfg: SkeletonConfig) -> float:
 
 
 def normalize_dtypes(skeleton):
-    """Force vertices to float32 and edges to uint32, in place.
-
-    kimimaro's compiled ``skeletontricks.create_distance_graph`` (reached from
-    ``remove_ticks``) declares ``float`` / ``uint32_t`` buffers and raises
-    ``ValueError: Buffer dtype mismatch`` on anything else. Both dtypes drift in
-    normal use: ``kimimaro.skeletonize`` hands back int64 edges under numpy 2,
-    arithmetic on vertices promotes them to float64, and — the one that actually
-    bites — ``kimimaro.post.remove_loops`` rebuilds edges as int64. Since
-    ``postprocess`` runs ``remove_loops`` before ``remove_ticks``, stock
-    postprocess raises for some arbors at any non-zero ``tick_threshold``, no
-    matter how clean its input was. Call this between the two.
+    """Force vertices and radii to float32 and edges to uint32, in place: the dtypes
+    the precomputed writer and neuroglancer expect (float32 vertex attributes), which
+    drift in normal use (``kimimaro.skeletonize`` returns int64 edges under numpy 2,
+    arithmetic on vertices promotes them to float64).
     """
     if skeleton is None:
         return skeleton
@@ -375,10 +368,10 @@ def fuse_body(fragments: Sequence[object], cfg: SkeletonConfig, body_id: int | N
               stats: dict | None = None):
     """Weld a body's block fragments into one skeleton (or None if nothing survives).
 
-    This inlines ``kimimaro.postprocess``'s own sequence (dust -> loops ->
-    radius-restricted join -> ticks) rather than calling it, so every step's
-    effect can be measured and reported; ``tests/test_skeletonize_e2e.py`` pins
-    the result against ``kimimaro.postprocess`` so the two cannot drift.
+    Follows ``kimimaro.postprocess``'s sequence (dust -> loops -> radius-restricted
+    join -> ticks) with the steps in :mod:`neu_skel.post`, so every step's effect can
+    be measured and reported, and so tick removal cannot split a neurite
+    (``post.remove_ticks`` says how kimimaro's does).
 
     Two joins happen, and it matters that they are different:
 
@@ -399,9 +392,9 @@ def fuse_body(fragments: Sequence[object], cfg: SkeletonConfig, body_id: int | N
     Pass a dict as ``stats`` to receive per-step accounting (see
     :func:`fusion_stats_summary` for what the fields mean).
     """
-    import kimimaro
-    from kimimaro.post import remove_dust, remove_loops, remove_ticks
     from osteoid import Skeleton
+
+    from .post import join_close_components, remove_dust, remove_loops, remove_ticks
 
     rec = stats if stats is not None else {}
     frags = [f for f in fragments if f is not None and len(f.vertices)]
@@ -417,8 +410,8 @@ def fuse_body(fragments: Sequence[object], cfg: SkeletonConfig, body_id: int | N
 
     # 1. seam join (bounded)
     radius = join_radius_nm(cfg)
-    skel = kimimaro.join_close_components(frags, radius=radius) if radius > 0 else merged
-    skel = normalize_dtypes(skel.consolidate())      # the join concatenates int64 edges
+    skel = join_close_components(merged, radius_nm=radius) if radius > 0 else merged
+    skel = normalize_dtypes(skel.consolidate())
     after_seam = _profile(skel)
     rec["cable_joined_nm"] = after_seam["cable"]
     rec["seam_join_comps_merged"] = before["comps"] - after_seam["comps"]
@@ -436,13 +429,12 @@ def fuse_body(fragments: Sequence[object], cfg: SkeletonConfig, body_id: int | N
     rec["loop_cable_delta_nm"] = after_loops["cable"] - after_dust["cable"]
 
     # 4. radius-restricted join (always on, inside postprocess)
-    skel = normalize_dtypes(kimimaro.join_close_components(skel, restrict_by_radius=True))
+    skel = normalize_dtypes(join_close_components(skel, restrict_by_radius=True))
     after_rjoin = _profile(skel)
     rec["radius_join_comps_merged"] = after_loops["comps"] - after_rjoin["comps"]
     rec["radius_join_cable_added_nm"] = after_rjoin["cable"] - after_loops["cable"]
 
-    # 5. ticks — short side branches off the main arbor. normalize_dtypes above is
-    #    load-bearing: remove_ticks hits compiled code that rejects int64/float64.
+    # 5. ticks — short side branches off the main arbor
     skel = remove_ticks(skel, cfg.postprocess_tick_nm)
     skel = normalize_dtypes(skel.consolidate())
     out = _profile(skel)
@@ -455,7 +447,6 @@ def fuse_body(fragments: Sequence[object], cfg: SkeletonConfig, body_id: int | N
 
     if out["verts"] == 0:
         return None
-    # join_close_components rebuilds from components, so the segid does not survive.
     skel.id = int(body_id) if body_id is not None else getattr(frags[0], "id", None)
     return skel
 

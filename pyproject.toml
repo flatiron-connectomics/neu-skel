@@ -17,9 +17,10 @@ authors = [{ name = "Erik Schomburg", email = "eschomburg@flatironinstitute.org"
 dependencies = [
     "numpy>=2",
     "scipy",
-    "kimimaro",        # TEASAR (GPL-3.0-or-later): the kimimaro tracer, block fusion
+    "kimimaro",        # TEASAR (GPL-3.0-or-later): the kimimaro tracer, neutu_trace's compiled core
     "dijkstra3d",      # GPL-3.0-or-later: distance and parent fields for neutu_trace
     "osteoid>=0.7.3",  # Skeleton; below 0.7.3 consolidate promotes edges to int64
+    "networkx",        # post.remove_loops (arrives with kimimaro, imported directly)
     "neu-lib",
     "neu-vol",
     "neu-morpho",      # the pipeline, fragment store, precomputed writer, metrics DB
