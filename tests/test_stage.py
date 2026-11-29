@@ -281,3 +281,21 @@ def test_a_manifest_outliving_its_output_is_refused_not_silently_skipped(tmp_pat
     s2 = skeletonize_segments(src, out, cfg, client=None, resume=False)
     assert s2["num_bodies_fused"] > 0
     assert os.path.exists(os.path.join(s2["out_dir"], "7"))
+
+
+def test_star_and_fuse_totals_are_recorded_for_progress(tmp_path):
+    """`neu-morpho progress` has no plan entry for the star passes; their totals (and
+    fusion's) come from manifest meta lines, written before dispatch."""
+    src = _write_seg_zarr(str(tmp_path / "seg.zarr"), _three_body_volume())
+    out = OutputConfig(dst=str(tmp_path / "out" / "segmentation"), work_dir=str(tmp_path / "out"))
+    summary = skeletonize_segments(src, out, SkeletonConfig(**SKEL_CFG), client=None)
+
+    totals = {}
+    for line in open(os.path.join(str(tmp_path / "out"), "progress.skel.jsonl")):
+        rec = json.loads(line)
+        if "total" in rec.get("meta", {}):
+            totals[rec["group"]] = rec["meta"]["total"]
+    for g in ("skel-star0", "skel-star1"):
+        assert totals[g] == sum(summary["star_counts"][g].values())
+    assert totals["skel-star0"] + totals["skel-star1"] == 19     # 27 corners less the 8 outer ones
+    assert totals["skel-fuse"] == sum(summary["status_counts"].values()) == 3

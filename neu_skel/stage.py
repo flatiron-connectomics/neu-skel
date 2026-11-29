@@ -343,8 +343,9 @@ def skeletonize_segments(
                                         cfg.block_shape, shape)
             for colour in (0, 1):
                 group = f"skel-star{colour}"
-                todo = [st for st in stars if _seams.star_colour(st) == colour
-                        and not (resume and is_complete(manifest, group, st))]
+                mine = [st for st in stars if _seams.star_colour(st) == colour]
+                manifest.record_meta(group, total=len(mine))     # for `neu-morpho progress`
+                todo = [st for st in mine if not (resume and is_complete(manifest, group, st))]
                 worker = functools.partial(_trace_one_star, seg_spec=seg_spec,
                                            chunked_dir=chunked_dir, seams_dir=seams_dir, cfg=cfg,
                                            allow=allow, grid=grid_shape,
@@ -356,6 +357,7 @@ def skeletonize_segments(
             bodies = _frag.list_bodies(chunked_dir)
             if allow is not None:
                 bodies = [b for b in bodies if b in allow]
+            manifest.record_meta("skel-fuse", total=len(bodies))
             todo = [b for b in bodies if not (resume and is_complete(manifest, "skel-fuse", b))]
             fused = len(todo)
             worker = functools.partial(
