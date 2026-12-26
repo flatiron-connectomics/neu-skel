@@ -55,7 +55,10 @@ neu-skel run --src /path/to/seg \
 ```
 
 Its options are those of `neu-morpho run` that apply to skeletons (ROI, block, body
-selection, occupancy, dask), plus `--skel-scale`, `--tracer` and `--neutu-cost`. Bodies
+selection, occupancy, dask), plus `--skel-scale`, `--tracer`, `--neutu-cost`, the `--seam`
+options and `--joins-within-body`, which is for a segmentation whose bodies were cut where
+their neurites touch (`neu-proc separate-contacts`): it joins skeleton pieces only where the
+body's own voxels link them. Bodies
 are chosen as in neu-morpho:
 
 - `--min-voxels` / `--limit-bodies` select from the index's voxel counts, so the work
