@@ -126,7 +126,8 @@ def remove_loops(skel):
 # --------------------------------------------------------------------------- #
 # joins
 # --------------------------------------------------------------------------- #
-def join_close_components(skel, radius_nm: float = np.inf, restrict_by_radius: bool = False):
+def join_close_components(skel, radius_nm: float = np.inf, restrict_by_radius: bool = False,
+                          accept=None):
     """Join connected components by straight edges, closest pair first (Kruskal), until
     no two remaining components have a qualifying pair of vertices.
 
@@ -137,6 +138,10 @@ def join_close_components(skel, radius_nm: float = np.inf, restrict_by_radius: b
     larger; kimimaro tests only the single nearest pair. Only components whose bounding
     boxes come within reach are compared, so the cost follows the vertices near other
     components, not the square of the component count.
+
+    ``accept(a, b, piece)`` may refuse a pair (positions ``a`` and ``b``; ``piece``, the
+    vertices of the smaller component, which ``a`` is on); the next closest is then tried,
+    over all the qualifying pairs.
     """
     from scipy.spatial import cKDTree
 
@@ -175,6 +180,15 @@ def join_close_components(skel, radius_nm: float = np.inf, restrict_by_radius: b
         if big not in trees:
             trees[big] = cKDTree(v[members[big]])
         bound = reach(c1, c2)
+        if accept is not None:
+            s = members[small]
+            hits = trees[big].query_ball_point(v[s], (r[s] + rmax[big] if restrict_by_radius else bound) * (1 + 1e-9))
+            a = np.repeat(s, [len(h) for h in hits])
+            b = members[big][np.concatenate([np.asarray(h, np.int64) for h in hits])]
+            d = np.linalg.norm(v[a] - v[b], axis=1)
+            fit = d <= r[a] + r[b] if restrict_by_radius else np.ones(len(d), bool)
+            cand += zip(d[fit].tolist(), a[fit].tolist(), b[fit].tolist())
+            continue
         d, j = trees[big].query(v[members[small]], distance_upper_bound=bound * (1 + 1e-9) if np.isfinite(bound) else np.inf)
         ok = np.isfinite(d)
         a, b, d = members[small][ok], members[big][j[ok]], d[ok]
@@ -197,7 +211,7 @@ def join_close_components(skel, radius_nm: float = np.inf, restrict_by_radius: b
     new = []
     for _, a, b in sorted(cand):
         ra, rb = find(lab[a]), find(lab[b])
-        if ra != rb:
+        if ra != rb and (accept is None or accept(v[a], v[b], v[members[lab[a]]])):
             parent[rb] = ra
             new.append((a, b))
     if not new:

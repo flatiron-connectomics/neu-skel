@@ -295,12 +295,20 @@ def trace_mask(sub, cfg, targets=None, dust=None, protect_targets=False):
     return v, r, np.asarray(e, int).reshape(-1, 2)
 
 
-def attach(V, R, E, p, snap):
+def attach(V, R, E, p, snap, accept=None):
     """The nearest point to ``p`` on the edges ``E`` (lists, mutated): returns (vertex
-    index, distance), splitting that edge unless an end is within ``snap``."""
+    index, distance), splitting that edge unless an end is within ``snap``. With
+    ``accept(q, d)``, the nearest point it accepts, or ``(-1, inf)``."""
+    def nearest(d, q):
+        if accept is None:
+            return int(np.argmin(d))
+        return next((int(k) for k in np.argsort(d, kind="stable") if accept(q[k], d[k])), -1)
+
     if not E:
-        d = np.linalg.norm(np.asarray(V, float) - p, axis=1)
-        return int(np.argmin(d)), float(d.min())
+        q = np.asarray(V, float)
+        d = np.linalg.norm(q - p, axis=1)
+        k = nearest(d, q)
+        return (k, float(d[k])) if k >= 0 else (-1, np.inf)
     e = np.asarray(E, int)
     Va = np.asarray(V, float)
     a, b = Va[e[:, 0]], Va[e[:, 1]]
@@ -308,7 +316,9 @@ def attach(V, R, E, p, snap):
     t = np.clip(np.einsum("ij,ij->i", p - a, ab) / np.maximum(np.einsum("ij,ij->i", ab, ab), 1e-12), 0, 1)
     q = a + t[:, None] * ab
     d = np.linalg.norm(q - p, axis=1)
-    k = int(np.argmin(d))
+    k = nearest(d, q)
+    if k < 0:
+        return -1, np.inf
     u, w = (int(x) for x in e[k])
     if np.linalg.norm(q[k] - a[k]) <= snap:
         return u, float(d[k])
@@ -407,6 +417,7 @@ def trace_star(labels, read_lo, index, grid, cfg, incoming, cover, allow=None,
     from scipy.spatial import cKDTree
 
     from .skeletonize import _label_boxes
+    from .within import Linked, mask_reader
 
     vs = float(cfg.anisotropy[0])
     colour = star_colour(index)
@@ -468,11 +479,19 @@ def trace_star(labels, read_lo, index, grid, cfg, incoming, cover, allow=None,
             continue
         V, R, E = list(v), list(r), [tuple(x) for x in e]
         # incoming cut points: a vertex at the exact stored position, joined to the trace
+        read_body = mask_reader(labels, read_lo, body)
         exact = []
         for k in range(len(mine)):
-            j, d = attach(V, R, E, pos_vox[k], 0.25)
             # the star stops about a radius short of a covered stretch, so allow two
-            if d * vs <= max(3 * vs, 2 * float(incoming["radius_nm"][mine[k]])):
+            reach_nm = max(3 * vs, 2 * float(incoming["radius_nm"][mine[k]]))
+            accept = None
+            if cfg.joins_within_body:
+                near = Linked(read_body, pos_vox[k], reach_nm / vs)
+
+                def accept(q, d, near=near, reach_nm=reach_nm):
+                    return d * vs <= reach_nm and near(q)
+            j, d = attach(V, R, E, pos_vox[k], 0.25, accept)
+            if d * vs <= reach_nm:
                 exact.append((len(V), pos_nm[k]))
                 V.append(pos_vox[k])
                 R.append(float(incoming["radius_nm"][mine[k]]) / vs)

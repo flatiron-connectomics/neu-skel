@@ -58,7 +58,7 @@ def test_skeleton_fuse_failure_is_isolated_and_retried(tmp_path, monkeypatch):
     real = mod.fuse_body
     calls = {"n": 0}
 
-    def flaky(fragments, cfg_, body_id=None, stats=None):
+    def flaky(fragments, cfg_, body_id=None, stats=None, **kw):
         if body_id == 8:                       # one poisoned body
             calls["n"] += 1
             raise RuntimeError("synthetic fusion failure")
@@ -96,7 +96,7 @@ def test_failed_body_metrics_are_not_written(tmp_path, monkeypatch):
     out = OutputConfig(dst=str(tmp_path / "out" / "segmentation"), work_dir=str(tmp_path / "out"))
     db_path = str(tmp_path / "m.db")
 
-    def flaky(fragments, cfg_, body_id=None, stats=None):
+    def flaky(fragments, cfg_, body_id=None, stats=None, **kw):
         raise RuntimeError("all bodies fail")
 
     monkeypatch.setattr(mod, "fuse_body", flaky)
@@ -299,3 +299,25 @@ def test_star_and_fuse_totals_are_recorded_for_progress(tmp_path):
         assert totals[g] == sum(summary["star_counts"][g].values())
     assert totals["skel-star0"] + totals["skel-star1"] == 19     # 27 corners less the 8 outer ones
     assert totals["skel-fuse"] == sum(summary["status_counts"].values()) == 3
+
+
+def test_joins_within_body_reaches_both_steps_and_is_part_of_the_grid_record(tmp_path):
+    """One body: two neurites two voxels apart, linked only at one end."""
+    from neu_morpho.ops.manifest import GridChanged
+
+    vol = np.zeros((48, 32, 32), np.uint64)
+    vol[4:44, 8:12, 8:12] = 7
+    vol[4:44, 14:18, 8:12] = 7
+    vol[40:44, 8:18, 8:12] = 7
+    src = _write_seg_zarr(str(tmp_path / "seg.zarr"), vol)
+    out = OutputConfig(dst=str(tmp_path / "out" / "segmentation"), work_dir=str(tmp_path / "out"))
+    summary = skeletonize_segments(src, out, SkeletonConfig(**SKEL_CFG, joins_within_body=True))
+    assert summary["status_counts"] == {"written": 1}
+    from osteoid import Skeleton
+    with open(os.path.join(summary["out_dir"], "7"), "rb") as f:
+        sk = Skeleton.from_precomputed(f.read())
+    v, e = np.asarray(sk.vertices)[:, ::-1] / 8, np.asarray(sk.edges)      # stored xyz
+    across = (v[e][:, :, 1].min(axis=1) < 12) & (v[e][:, :, 1].max(axis=1) > 13)
+    assert across.any() and v[e][across][:, :, 0].min() > 36                # only at the link
+    with pytest.raises(GridChanged):
+        skeletonize_segments(src, out, SkeletonConfig(**SKEL_CFG))

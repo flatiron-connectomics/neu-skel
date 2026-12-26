@@ -371,7 +371,7 @@ def _profile(skeleton) -> dict:
 
 
 def fuse_body(fragments: Sequence[object], cfg: SkeletonConfig, body_id: int | None = None,
-              stats: dict | None = None):
+              stats: dict | None = None, accept=None):
     """Weld a body's block fragments into one skeleton (or None if nothing survives).
 
     Follows ``kimimaro.postprocess``'s sequence (dust -> loops -> radius-restricted
@@ -395,6 +395,9 @@ def fuse_body(fragments: Sequence[object], cfg: SkeletonConfig, body_id: int | N
     Components too far apart to join are **kept, disconnected**, not discarded —
     the only thing that deletes a component is the dust threshold.
 
+    ``accept`` may refuse either join between two points (``post.join_close_components``);
+    a refused piece joins elsewhere or stays disconnected.
+
     Pass a dict as ``stats`` to receive per-step accounting (see
     :func:`fusion_stats_summary` for what the fields mean).
     """
@@ -416,7 +419,7 @@ def fuse_body(fragments: Sequence[object], cfg: SkeletonConfig, body_id: int | N
 
     # 1. seam join (bounded)
     radius = join_radius_nm(cfg)
-    skel = join_close_components(merged, radius_nm=radius) if radius > 0 else merged
+    skel = join_close_components(merged, radius_nm=radius, accept=accept) if radius > 0 else merged
     skel = normalize_dtypes(skel.consolidate())
     after_seam = _profile(skel)
     rec["cable_joined_nm"] = after_seam["cable"]
@@ -435,7 +438,7 @@ def fuse_body(fragments: Sequence[object], cfg: SkeletonConfig, body_id: int | N
     rec["loop_cable_delta_nm"] = after_loops["cable"] - after_dust["cable"]
 
     # 4. radius-restricted join (always on, inside postprocess)
-    skel = normalize_dtypes(join_close_components(skel, restrict_by_radius=True))
+    skel = normalize_dtypes(join_close_components(skel, restrict_by_radius=True, accept=accept))
     after_rjoin = _profile(skel)
     rec["radius_join_comps_merged"] = after_loops["comps"] - after_rjoin["comps"]
     rec["radius_join_cable_added_nm"] = after_rjoin["cable"] - after_loops["cable"]

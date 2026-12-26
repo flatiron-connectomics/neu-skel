@@ -123,6 +123,12 @@ class SkeletonConfig:
     #                      pieces' cross-sections nearly touch)
     #   float("inf")    -> join every component into one tree, at any distance
     join_radius_nm: float | None = None
+    # Join two points only where the body's own voxels link them close by (neu_skel.within),
+    # for seams="retrace"'s cut points and both fusion joins; a piece of the body that is
+    # separate from the rest may still be joined. For a segmentation with a body's touching
+    # neurites cut apart, where the nearest piece can be the neurite across the cut. Costs
+    # small reads of the segmentation in stage 2.
+    joins_within_body: bool = False
     # postprocess: dust removal, loop breaking, a radius-restricted join, then
     # tick removal. dust_threshold is applied to each COMPONENT of this one body,
     # so a body whose entire skeleton is shorter than it is deleted outright

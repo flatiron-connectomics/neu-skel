@@ -74,6 +74,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seam-hysteresis", type=int, default=8, metavar="VOX",
                    help="--seams retrace: block-trace pieces never this much deeper than "
                         "the zone are left to the zone trace (default 8; 0 disables)")
+    p.add_argument("--joins-within-body", action="store_true",
+                   help="join skeleton pieces only where the body's own voxels link them "
+                        "close by, so a piece is not tied to another neurite across a thin "
+                        "gap. For a segmentation from neu-proc separate-contacts")
     p.add_argument("--roi", help="z0,y0,x0,z1,y1,x1 voxels, at --roi-scale")
     p.add_argument("--roi-scale", type=int, default=None,
                    help="scale the --roi values are given in; required with --roi")
@@ -192,9 +196,10 @@ def _run(args) -> int:
 
 
 def _seam_settings(args) -> dict:
-    """The --seams options as SkeletonConfig fields."""
+    """The --seams and --joins-within-body options as SkeletonConfig fields."""
     return {"seams": args.seams, "seam_halo_vox": args.seam_halo, "seam_zone_vox": args.seam_zone,
-            "seam_star_context_vox": args.seam_context, "seam_hysteresis_vox": args.seam_hysteresis}
+            "seam_star_context_vox": args.seam_context, "seam_hysteresis_vox": args.seam_hysteresis,
+            "joins_within_body": args.joins_within_body}
 
 
 def _meshed_allowlist(plan, *, write: bool) -> str:

@@ -168,8 +168,9 @@ def _trace_one_star(index, *, seg_spec: dict, chunked_dir: str, seams_dir: str,
     return (index, "written" if frags else "empty")
 
 
-def _fuse_one_body(body_id: int, *, chunked_dir: str, out_dir: str,
-                   cfg: SkeletonConfig) -> tuple:
+def _fuse_one_body(body_id: int, *, chunked_dir: str, out_dir: str, cfg: SkeletonConfig,
+                   seg_spec: dict | None = None,
+                   level_origin_nm: Sequence[float] = (0.0, 0.0, 0.0)) -> tuple:
     """Returns ``(body_id, status, metrics, info)`` — the driver splits these out.
 
     ``empty`` means the body had no fragments; ``dust`` means postprocess consumed
@@ -182,7 +183,14 @@ def _fuse_one_body(body_id: int, *, chunked_dir: str, out_dir: str,
     if not frags:
         return (body_id, "empty", None, {})
     stats: dict = {"body_id": int(body_id)}
-    skel = fuse_body(frags, cfg, body_id=body_id, stats=stats)
+    accept = None
+    if cfg.joins_within_body:
+        from neu_vol.backends.base import open_backend
+
+        from .within import fusion_test, volume_reader
+        accept = fusion_test(volume_reader(open_backend(seg_spec), body_id),
+                             functools.partial(_seams.to_vox, cfg=cfg, level_origin_nm=level_origin_nm))
+    skel = fuse_body(frags, cfg, body_id=body_id, stats=stats, accept=accept)
     if skel is None:
         return (body_id, "dust", None, stats)
     write_body_skeleton(out_dir, body_id, skel)
@@ -300,7 +308,8 @@ def skeletonize_segments(
     seam_settings = ({"seams": "retrace", "seam_halo_vox": cfg.seam_halo_vox,
                       "seam_zone_vox": cfg.seam_zone_vox,
                       "seam_star_context_vox": cfg.seam_star_context_vox,
-                      "seam_hysteresis_vox": cfg.seam_hysteresis_vox} if retrace
+                      "seam_hysteresis_vox": cfg.seam_hysteresis_vox,
+                      "joins_within_body": cfg.joins_within_body} if retrace
                      else {"seams": "plane" if cfg.fix_borders else "none"})
     check_grid(manifest, "skel-chunk",
                grid_record(cfg.block_shape, cfg.anisotropy, tracer=str(cfg.tracer), **seam_settings),
@@ -362,7 +371,8 @@ def skeletonize_segments(
             fused = len(todo)
             worker = functools.partial(
                 guarded, functools.partial(_fuse_one_body, chunked_dir=chunked_dir,
-                                           out_dir=out_dir, cfg=cfg))
+                                           out_dir=out_dir, cfg=cfg, seg_spec=seg_spec,
+                                           level_origin_nm=tuple(map(float, level_origin_nm))))
 
             def on_result(batch):             # runs in the driver (sole DB/manifest writer)
                 rows = []
